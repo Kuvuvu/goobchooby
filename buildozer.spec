@@ -1,15 +1,44 @@
 [app]
-title = Goopy's 5 Week Training Program
-package.name = goopys5weekplan
-package.domain = org.test
+
+# App display name
+title = My Kivy App
+
+# Lowercase letters/numbers only, no spaces
+package.name = mykivyapp
+
+# Reverse domain format (e.g., org.yourname)
+package.domain = org.example
+
+# Folder where main.py is located
 source.dir = .
-source.include_exts = py,png,jpg,kv,atlas
-version = 0.1
+
+# File types to include inside the APK
+source.include_exts = py,png,jpg,kv,atlas,ttf
+
+# App version
+version = 7
+
+# Comma-separated Python dependencies (add any extra libraries your app imports)
 requirements = python3,kivy
+
+# Supported orientations: portrait, landscape, or all
 orientation = portrait
 fullscreen = 0
+
+# Android target settings
+android.minapi = 24
+android.ndk = 28c
 android.archs = arm64-v8a
+android.accept_sdk_license = True
+android.allow_backup = True
+
+# Uncomment if your app needs internet access
+# android.permissions = INTERNET
 
 [buildozer]
+
+# 2 = full verbose logs for easier GitHub Actions debugging
 log_level = 2
-warn_on_root = 1
+
+# Prevents interactive prompts if run inside a root container
+warn_on_root = 0
