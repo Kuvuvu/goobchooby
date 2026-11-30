@@ -1,7 +1,7 @@
 [app]
 
 # App display name
-title = Goopy's 5-Week Program
+title = Goopy/'s 5-Week Program
 
 # Lowercase letters/numbers only, no spaces
 package.name = goopys5weekprogram
