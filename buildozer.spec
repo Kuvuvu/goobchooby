@@ -21,11 +21,16 @@ version = 7
 # Comma-separated Python dependencies (add any extra libraries your app imports)
 requirements = python3==3.13.16,hostpython3==3.13.16,kivy
 
+# App icon and loading screen (presplash) in the root folder
+icon.filename = %(source.dir)s/icon.png
+presplash.filename = %(source.dir)s/presplash.png
+android.presplash_color = #000000
+
 # Supported orientations: portrait, landscape, or all
 orientation = portrait
 fullscreen = 0
 
-# Android target settings (API 36 is paired with p4a develop; NDK 28c stays cached)
+# Android target settings
 android.api = 36
 android.minapi = 24
 android.ndk = 28c
