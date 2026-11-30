@@ -25,12 +25,16 @@ requirements = python3==3.13.16,hostpython3==3.13.16,kivy
 orientation = portrait
 fullscreen = 0
 
-# Android target settings
+# Android target settings (API 36 is paired with p4a develop; NDK 28c stays cached)
+android.api = 36
 android.minapi = 24
 android.ndk = 28c
 android.archs = arm64-v8a
 android.accept_sdk_license = True
 android.allow_backup = True
+
+# Use python-for-android develop branch to fix Android wheel install errors
+p4a.branch = develop
 
 # Uncomment if your app needs internet access
 # android.permissions = INTERNET
