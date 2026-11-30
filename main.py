@@ -31,7 +31,8 @@ try:
     from kivy.uix.popup import Popup
     from kivy.uix.textinput import TextInput
     from kivy.uix.widget import Widget
-    from kivy.metrics import dp  
+    from kivy.metrics import dp
+    from kivy.utils import platform
 except ImportError:
     sys.exit("Kivy not found. Pip install kivy.")
 
@@ -41,9 +42,14 @@ DATA_FILE = "mario_training_data.json"
 CORRUPT_FLAG = False
 IO_ERROR_FLAG = False
 
-# --- UNIT CONVERSION CONSTANTS ---
+# --- UNIT CONVERSION & BOUNDS CONSTANTS ---
 KG_PER_LB = 0.45359237
 LBS_PER_KG = 1.0 / KG_PER_LB
+MAX_LIFT_LBS = 2200.0
+MAX_LIFT_KG = 1000.0
+MAX_BW_LBS = 1000.0
+MAX_BW_KG = 450.0
+MAX_REST_OVERTIME_SEC = 3600
 
 # --- SETTINGS ---
 BLUE = (0.2, 0.6, 1, 1)
@@ -55,7 +61,39 @@ YELLOW = (1, 1, 0, 1)
 WHITE = (1, 1, 1, 1)
 
 TEXT_SIZE = '18sp'
+BTN_TEXT_SIZE = '16sp'
 NOTE_SIZE = '16sp'
+
+def get_top_padding():
+    if platform == 'android':
+        try:
+            from jnius import autoclass
+            Resources = autoclass('android.content.res.Resources')
+            res = Resources.getSystem()
+            res_id = res.getIdentifier('status_bar_height', 'dimen', 'android')
+            if res_id > 0:
+                return max(res.getDimensionPixelSize(res_id), dp(36)) + dp(10)
+        except Exception:
+            pass
+        return dp(48)
+    return dp(10)
+
+def get_bottom_padding():
+    if platform == 'android':
+        try:
+            from jnius import autoclass
+            Resources = autoclass('android.content.res.Resources')
+            res = Resources.getSystem()
+            res_id = res.getIdentifier('navigation_bar_height', 'dimen', 'android')
+            if res_id > 0:
+                return max(res.getDimensionPixelSize(res_id), dp(24)) + dp(6)
+        except Exception:
+            pass
+        return dp(28)
+    return dp(10)
+
+def get_screen_padding():
+    return [dp(10), get_top_padding(), dp(10), get_bottom_padding()]
 
 # --- FULL TEXTS ---
 def get_info_text():
@@ -80,7 +118,7 @@ def get_info_text():
         "to create 'the pump' (cellular swelling), signaling your body to repair and grow muscle tissue.\n\n"
         "[b]PROGRESSION METHODS[/b]\n"
         "Growth comes from Progressive Overload. For main lifts, weight increases linearly. "
-        "For accessories, use Double Progression: keep the weight the same until you can hit all 12 reps on the 4th set with good form. "
+        "For accessories, use Double Progression: keep the weight the same until you can hit 12 reps on the 4th set with good form on two consecutive exercise days. "
         "Only then do you increase the weight.\n\n"
         "[b]REST & RECOVERY[/b]\n"
         "You do not grow in the gym; you grow while you sleep. The plan includes a specific Deload (Week 5) to allow accumulated "
@@ -162,6 +200,13 @@ def get_unit():
 def is_kg():
     return get_unit() == "kg"
 
+def get_max_lift_display():
+    return MAX_LIFT_KG if is_kg() else MAX_LIFT_LBS
+
+def get_max_bw_display(unit=None):
+    u = unit if unit is not None else get_unit()
+    return MAX_BW_KG if u == "kg" else MAX_BW_LBS
+
 def to_display_val(lbs_val):
     v = float(lbs_val)
     return v * KG_PER_LB if is_kg() else v
@@ -208,6 +253,11 @@ def get_sorted_bw_entries():
             continue
     parsed.sort(key=lambda item: (item[2], item[0]))
     return parsed
+
+def sync_stats_bodyweight():
+    entries = get_sorted_bw_entries()
+    if entries:
+        MarioData["Stats"]["Bodyweight"] = bw_entry_to_unit(entries[-1][1], "lbs")
 
 def get_weekly_bw_averages(target_unit=None):
     if target_unit is None:
@@ -277,10 +327,14 @@ def validate_w5_pr_input(lft, text, p):
     except ValueError:
         p.show_error("Enter a valid number.")
         return None
-    if val <= 0:
+    if val <= 0 or not math.isfinite(val):
         p.show_error("Weight must be greater than 0.")
         return None
     unit = get_unit()
+    max_w = get_max_lift_display()
+    if val > max_w:
+        p.show_error(f"Weight cannot exceed {int(max_w)} {unit}.")
+        return None
     snapped = max(2.5 if is_kg() else 5.0, rnd_display(val))
     cur_pr_disp = to_display_val(MarioData["PRs"].get(lft, 0))
     warnings = []
@@ -320,6 +374,19 @@ def clear_global_rest(only_if_key=None, only_if_ctx=None):
     timers["Global_Rest_Key"] = None
     return True
 
+def get_active_rest_end(ctx):
+    timers = MarioData.get("Timers", {})
+    if timers.get("Global_Rest_Context") != ctx:
+        return None
+    end_time = timers.get("Global_Rest")
+    if end_time is None:
+        return None
+    if time.time() - end_time > MAX_REST_OVERTIME_SEC:
+        clear_global_rest(only_if_ctx=ctx)
+        save_d()
+        return None
+    return end_time
+
 def _safe_num(val):
     if isinstance(val, bool):
         return None
@@ -352,12 +419,15 @@ def load_d():
 
             if isinstance(d.get("Stats"), dict):
                 st = d["Stats"]
-                if _safe_num(st.get("Bodyweight")) and _safe_num(st.get("Bodyweight")) > 0:
-                    MarioData["Stats"]["Bodyweight"] = _safe_num(st["Bodyweight"])
-                if _safe_num(st.get("Age")) and 10 <= int(_safe_num(st["Age"])) <= 110:
-                    MarioData["Stats"]["Age"] = int(_safe_num(st["Age"]))
-                if _safe_num(st.get("Resting HR")) and 30 <= int(_safe_num(st["Resting HR"])) <= 120:
-                    MarioData["Stats"]["Resting HR"] = int(_safe_num(st["Resting HR"]))
+                bw_v = _safe_num(st.get("Bodyweight"))
+                if bw_v is not None and 0 < bw_v <= MAX_BW_LBS:
+                    MarioData["Stats"]["Bodyweight"] = bw_v
+                age_v = _safe_num(st.get("Age"))
+                if age_v is not None and 10 <= int(age_v) <= 110:
+                    MarioData["Stats"]["Age"] = int(age_v)
+                rhr_v = _safe_num(st.get("Resting HR"))
+                if rhr_v is not None and 30 <= int(rhr_v) <= 120:
+                    MarioData["Stats"]["Resting HR"] = int(rhr_v)
                 if isinstance(st.get("Height"), str):
                     MarioData["Stats"]["Height"] = st["Height"]
 
@@ -367,7 +437,7 @@ def load_d():
                     prs["Bench Press"] = prs.pop("Bench")
                 for k in ["Bench Press", "Deadlift", "Squat"]:
                     v = _safe_num(prs.get(k))
-                    if v is not None and v > 0:
+                    if v is not None and 0 < v <= MAX_LIFT_LBS:
                         MarioData["PRs"][k] = v
 
             old_acc = {}
@@ -379,7 +449,7 @@ def load_d():
                     acc_raw.setdefault("Adduction", val)
                 for k, raw_v in acc_raw.items():
                     v = _safe_num(raw_v)
-                    if isinstance(k, str) and v is not None and v >= 0:
+                    if isinstance(k, str) and v is not None and 0 <= v <= MAX_LIFT_LBS:
                         MarioData["Accessory_Weights"][k] = v
                         old_acc[k] = v
 
@@ -390,12 +460,14 @@ def load_d():
                         d_str = item.get("date")
                         w_num = _safe_num(item.get("weight"))
                         u_str = item.get("unit")
-                        if isinstance(d_str, str) and w_num is not None and w_num > 0 and u_str in ["lbs", "kg"]:
-                            try:
-                                datetime.date.fromisoformat(d_str)
-                                clean_bw.append({"date": d_str, "weight": w_num, "unit": u_str})
-                            except ValueError:
-                                pass
+                        if isinstance(d_str, str) and w_num is not None and u_str in ["lbs", "kg"]:
+                            max_u = get_max_bw_display(u_str)
+                            if 0 < w_num <= max_u:
+                                try:
+                                    datetime.date.fromisoformat(d_str)
+                                    clean_bw.append({"date": d_str, "weight": w_num, "unit": u_str})
+                                except ValueError:
+                                    pass
                 MarioData["Bodyweight_Log"] = clean_bw
 
             if isinstance(d.get("Notes"), str):
@@ -450,7 +522,7 @@ def load_d():
                 clean_goals = {}
                 for gk, gv in d["W5_Goals"].items():
                     gv_num = _safe_num(gv)
-                    if isinstance(gk, str) and gv_num is not None and gv_num > 0:
+                    if isinstance(gk, str) and gv_num is not None and 0 < gv_num <= MAX_LIFT_LBS:
                         clean_goals[gk] = gv_num
                 MarioData["W5_Goals"] = clean_goals
 
@@ -498,6 +570,8 @@ def save_d():
 def plt(w, is_barbell=True):
     try:
         w = float(w)
+        if not math.isfinite(w) or w > (1500.0 if is_kg() else 3300.0):
+            return ""
         if is_kg():
             base = 20.0 if is_barbell else 0.0
             plates = [20, 15, 10, 5, 2.5, 1.25]
@@ -511,9 +585,10 @@ def plt(w, is_barbell=True):
             return "Empty Bar" if is_barbell else "Bodyweight"
         l = []
         for p in plates:
-            while s >= p - 1e-6: 
-                l.append(str(p))
-                s -= p
+            cnt = int((s + 1e-6) // p)
+            if cnt > 0:
+                l.extend([str(p)] * cnt)
+                s -= cnt * p
         if not l:
             return "Empty Bar" if is_barbell else "Bodyweight"
         return f"[{', '.join(l)}] per side" if is_barbell else f"[{', '.join(l)}] added"
@@ -578,28 +653,15 @@ def is_day_complete(w, d):
         elif d == "Friday": ml = "Squat"
         else: ml = None
     
+    required_keys = []
     if ml:
-        w_key = f"Warmup_{w}_{d}_{ml}"
-        if w_key == "Warmup_5_Thursday_Bench Press":
-            if w_key not in MarioData["Pip_Progress"]: 
-                return False
-            pips = MarioData["Pip_Progress"][w_key]
-            if len(pips) < 4 or not all(pips[:4]): 
-                return False
-        else:
-            if w_key not in MarioData["Pip_Progress"] or not all(MarioData["Pip_Progress"][w_key]) or not MarioData["Pip_Progress"][w_key]: 
-                return False
-        
+        required_keys.append((f"Warmup_{w}_{d}_{ml}", 4 if w == 5 else 3))
         if w != 5:
-            if f"{w}_{d}_{ml}_Str" not in MarioData["Pip_Progress"] or not all(MarioData["Pip_Progress"][f"{w}_{d}_{ml}_Str"]): 
-                return False
-            if f"{w}_{d}_{ml}_Vol" not in MarioData["Pip_Progress"] or not all(MarioData["Pip_Progress"][f"{w}_{d}_{ml}_Vol"]): 
-                return False
+            required_keys.append((f"{w}_{d}_{ml}_Str", 3))
+            required_keys.append((f"{w}_{d}_{ml}_Vol", 3))
         else:
-            if f"{w}_{d}_{ml}_PR" not in MarioData["Pip_Progress"] or not all(MarioData["Pip_Progress"][f"{w}_{d}_{ml}_PR"]): 
-                return False
+            required_keys.append((f"{w}_{d}_{ml}_PR", 1))
     
-    acc_keys = []
     if w == 5:
         if d in ["Monday", "Tuesday"]:
             sel_key = f"{w}_{d}"
@@ -608,32 +670,36 @@ def is_day_complete(w, d):
                 return False 
             for ex in selected: 
                 if ex == "Abduction & adduction":
-                    acc_keys.append(f"{w}_{d}_Abduction")
-                    acc_keys.append(f"{w}_{d}_Adduction")
+                    required_keys.append((f"{w}_{d}_Abduction", 3))
+                    required_keys.append((f"{w}_{d}_Adduction", 3))
                 else:
-                    acc_keys.append(f"{w}_{d}_{ex}")
+                    required_keys.append((f"{w}_{d}_{ex}", 3))
         else:
             rands = MarioData.get("W5_Random", {}).get(d, [])
             if len(rands) != 3: 
                 return False 
             for ex in rands: 
                 if ex == "Abduction & adduction":
-                    acc_keys.append(f"{w}_{d}_Abduction")
-                    acc_keys.append(f"{w}_{d}_Adduction")
+                    required_keys.append((f"{w}_{d}_Abduction", 3))
+                    required_keys.append((f"{w}_{d}_Adduction", 3))
                 else:
-                    acc_keys.append(f"{w}_{d}_{ex}")
+                    required_keys.append((f"{w}_{d}_{ex}", 3))
     else:
         acc, tp = get_day_accessories(w, d)
         if acc:
             for ex in acc.values(): 
                 if ex == "Abduction & adduction":
-                    acc_keys.append(f"{w}_{d}_Abduction")
-                    acc_keys.append(f"{w}_{d}_Adduction")
+                    required_keys.append((f"{w}_{d}_Abduction", 4))
+                    required_keys.append((f"{w}_{d}_Adduction", 4))
                 else:
-                    acc_keys.append(f"{w}_{d}_{ex}")
+                    required_keys.append((f"{w}_{d}_{ex}", 4))
     
-    for k in acc_keys:
-        if k not in MarioData["Pip_Progress"] or not all(MarioData["Pip_Progress"][k]) or not MarioData["Pip_Progress"][k]: 
+    if not required_keys:
+        return False
+
+    for k, req in required_keys:
+        pips = MarioData["Pip_Progress"].get(k, [])
+        if len(pips) < req or not all(pips[:req]): 
             return False
     return True
 
@@ -641,7 +707,6 @@ def is_day_complete(w, d):
 class PipButton(Button):
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.background_normal = ''
         self.background_color = GRAY
         self.color = WHITE
         self.bold = True
@@ -735,7 +800,6 @@ class LineGraph(Widget):
             y_max = max_v + pad_v
         y_range = max(0.1, y_max - y_min)
 
-        # Compute X ordinals with subtle offset for multiple entries on the same date
         date_counts = {}
         for dt, _, _ in self.points:
             o = dt.toordinal()
@@ -762,19 +826,16 @@ class LineGraph(Widget):
             coords.append((px, py))
 
         with self.canvas.before:
-            # Horizontal gridlines and Y ticks
             for i in range(4):
                 frac = i / 3.0
                 gy = plot_y + frac * plot_h
                 Color(0.22, 0.24, 0.29, 1)
                 Line(points=[plot_x, gy, plot_x + plot_w, gy], width=1)
 
-            # Axes
             Color(0.45, 0.48, 0.55, 1)
             Line(points=[plot_x, plot_y, plot_x, plot_y + plot_h], width=1.1)
             Line(points=[plot_x, plot_y, plot_x + plot_w, plot_y], width=1.1)
 
-            # Connecting line
             if len(coords) >= 2:
                 flat = []
                 for px, py in coords:
@@ -782,13 +843,11 @@ class LineGraph(Widget):
                 Color(*self.line_color)
                 Line(points=flat, width=dp(2))
 
-            # Data point markers
             r = dp(4)
             Color(*self.line_color)
             for px, py in coords:
                 Ellipse(pos=(px - r, py - r), size=(r * 2, r * 2))
 
-        # Y-axis tick labels
         for i in range(4):
             frac = i / 3.0
             gy = plot_y + frac * plot_h
@@ -802,7 +861,6 @@ class LineGraph(Widget):
                 halign='right'
             )
 
-        # Single-point value callout
         if len(coords) == 1:
             px, py = coords[0]
             self._add_axis_lbl(
@@ -817,7 +875,6 @@ class LineGraph(Widget):
                 bold=True
             )
 
-        # X-axis date labels (start, middle, end)
         lbl_w = dp(64)
         lbl_h = dp(22)
         lbl_y = self.y + dp(4)
@@ -827,11 +884,12 @@ class LineGraph(Widget):
             self._add_axis_lbl(self.points[0][2], plot_x, lbl_y, lbl_w, lbl_h, halign='left')
             self._add_axis_lbl(self.points[-1][2], plot_x + plot_w - lbl_w, lbl_y, lbl_w, lbl_h, halign='right')
         else:
-            mid_idx = len(self.points) // 2
             self._add_axis_lbl(self.points[0][2], plot_x, lbl_y, lbl_w, lbl_h, halign='left')
-            mid_x = max(plot_x + lbl_w, min(plot_x + plot_w - lbl_w * 2, coords[mid_idx][0] - lbl_w / 2))
-            if plot_w >= lbl_w * 3.1:
-                self._add_axis_lbl(self.points[mid_idx][2], mid_x, lbl_y, lbl_w, lbl_h, halign='center')
+            if x_span >= 2.0 and plot_w >= lbl_w * 3.1:
+                mid_ord = int(round((min_x + max_x) / 2.0))
+                mid_lbl = datetime.date.fromordinal(mid_ord).strftime("%m/%d")
+                mid_x = plot_x + (plot_w - lbl_w) / 2.0
+                self._add_axis_lbl(mid_lbl, mid_x, lbl_y, lbl_w, lbl_h, halign='center')
             self._add_axis_lbl(self.points[-1][2], plot_x + plot_w - lbl_w, lbl_y, lbl_w, lbl_h, halign='right')
 
 
@@ -840,14 +898,16 @@ class BodyweightEntryPopup(Popup):
         super().__init__(**kw)
         self.title = title_text.upper()
         self.size_hint = (0.9, None)
-        self.height = dp(390)
+        self.height = dp(460)
         self.save_callback = save_callback
         self.selected_unit = initial_unit if initial_unit in ["lbs", "kg"] else get_unit()
         date_default = initial_date if initial_date else datetime.date.today().isoformat()
 
         layout = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(8))
 
-        layout.add_widget(Label(text="Weight:", size_hint_y=None, height=dp(24), halign='left'))
+        lbl_w = Label(text="Weight:", size_hint_y=None, height=dp(24), halign='left', valign='middle')
+        lbl_w.bind(size=lbl_w.setter('text_size'))
+        layout.add_widget(lbl_w)
         self.input_w = TextInput(
             text=str(initial_weight),
             multiline=False,
@@ -861,8 +921,8 @@ class BodyweightEntryPopup(Popup):
         layout.add_widget(self.input_w)
 
         unit_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(10))
-        self.btn_lbs = Button(text="LBS", font_size='16sp')
-        self.btn_kg = Button(text="KG", font_size='16sp')
+        self.btn_lbs = Button(text="LBS", font_size=BTN_TEXT_SIZE)
+        self.btn_kg = Button(text="KG", font_size=BTN_TEXT_SIZE)
         self.btn_lbs.bind(on_release=lambda x: self.set_unit("lbs"))
         self.btn_kg.bind(on_release=lambda x: self.set_unit("kg"))
         unit_row.add_widget(self.btn_lbs)
@@ -870,7 +930,9 @@ class BodyweightEntryPopup(Popup):
         layout.add_widget(unit_row)
         self._refresh_unit_btns()
 
-        layout.add_widget(Label(text="Date (YYYY-MM-DD):", size_hint_y=None, height=dp(24), halign='left'))
+        lbl_d = Label(text="Date (YYYY-MM-DD):", size_hint_y=None, height=dp(24), halign='left', valign='middle')
+        lbl_d.bind(size=lbl_d.setter('text_size'))
+        layout.add_widget(lbl_d)
         self.input_d = TextInput(
             text=date_default,
             multiline=False,
@@ -913,12 +975,18 @@ class BodyweightEntryPopup(Popup):
         self.err_lbl.text = ""
 
     def shift_date(self, delta_days):
+        today = datetime.date.today()
         try:
             dt = datetime.date.fromisoformat(self.input_d.text.strip())
         except ValueError:
-            dt = datetime.date.today()
-        self.input_d.text = (dt + datetime.timedelta(days=delta_days)).isoformat()
-        self.err_lbl.text = ""
+            dt = today
+        new_dt = dt + datetime.timedelta(days=delta_days)
+        if new_dt > today:
+            new_dt = today
+            self.err_lbl.text = "Date cannot be in the future."
+        else:
+            self.err_lbl.text = ""
+        self.input_d.text = new_dt.isoformat()
 
     def _on_save(self, instance):
         w_txt = self.input_w.text.strip()
@@ -934,25 +1002,33 @@ class BodyweightEntryPopup(Popup):
         if w_val <= 0 or not math.isfinite(w_val):
             self.err_lbl.text = "Weight must be greater than 0."
             return
+        max_bw = get_max_bw_display(self.selected_unit)
+        if w_val > max_bw:
+            self.err_lbl.text = f"Weight cannot exceed {int(max_bw)} {self.selected_unit}."
+            return
         try:
             dt = datetime.date.fromisoformat(d_txt)
         except ValueError:
             self.err_lbl.text = "Date must be in YYYY-MM-DD format."
             return
+        if dt > datetime.date.today():
+            self.err_lbl.text = "Date cannot be in the future."
+            return
         self.save_callback(w_val, self.selected_unit, dt.isoformat(), self)
 
 
 class UpdatePopup(Popup):
-    def __init__(self, title_text, save_callback, input_filter='float', hint_text='', **kw):
+    def __init__(self, title_text, save_callback, input_filter='float', hint_text='', initial_text='', **kw):
         super().__init__(**kw)
         self.title = title_text.upper()
         self.size_hint = (0.85, None)
-        self.height = dp(255) 
+        self.height = dp(265) 
         self.confirmed_val = None
         
         layout = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
         
         self.input = TextInput(
+            text=str(initial_text),
             multiline=False,
             input_type='number',
             input_filter=input_filter,
@@ -967,9 +1043,13 @@ class UpdatePopup(Popup):
         self.err_lbl.bind(size=self.err_lbl.setter('text_size'))
         layout.add_widget(self.err_lbl)
         
-        save_btn = Button(text="SAVE", size_hint_y=None, height=dp(50), font_size='20sp')
+        btn_row = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
+        save_btn = Button(text="SAVE", background_color=GREEN, font_size='18sp')
         save_btn.bind(on_release=lambda x: save_callback(self.input.text, self))
-        layout.add_widget(save_btn)
+        btn_row.add_widget(save_btn)
+        cancel_btn = Button(text="CANCEL", background_color=GRAY, font_size='18sp', on_release=self.dismiss)
+        btn_row.add_widget(cancel_btn)
+        layout.add_widget(btn_row)
         
         self.content = layout
         Clock.schedule_once(self._focus_input, 0.2)
@@ -984,12 +1064,12 @@ class UpdatePopup(Popup):
 class BaseScreen(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.main_layout = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
+        self.main_layout = BoxLayout(orientation='vertical', padding=get_screen_padding(), spacing=dp(10))
         self.content_area = BoxLayout(orientation='vertical', spacing=dp(10))
         self.main_layout.add_widget(self.content_area)
         
         self.nav_bar = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        self.back_btn = Button(text="Back", background_color=BLUE)
+        self.back_btn = Button(text="Back", font_size=BTN_TEXT_SIZE, background_color=BLUE)
         self.back_btn.bind(on_release=self.go_back)
         self.nav_bar.add_widget(self.back_btn)
         
@@ -1003,7 +1083,7 @@ class BaseScreen(Screen):
 class BaseScroll(Screen): 
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.main_layout = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
+        self.main_layout = BoxLayout(orientation='vertical', padding=get_screen_padding(), spacing=dp(10))
         
         self.scroll = ScrollView(size_hint=(1, 1))
         self.content = GridLayout(cols=1, spacing=dp(10), size_hint_y=None, padding=[0, dp(10), 0, dp(10)])
@@ -1012,7 +1092,7 @@ class BaseScroll(Screen):
         self.main_layout.add_widget(self.scroll)
         
         self.nav_bar = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        self.back_btn = Button(text="Back", background_color=BLUE)
+        self.back_btn = Button(text="Back", font_size=BTN_TEXT_SIZE, background_color=BLUE)
         self.back_btn.bind(on_release=self.go_back)
         self.nav_bar.add_widget(self.back_btn)
         
@@ -1036,7 +1116,7 @@ class Menu(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
         
-        self.main_layout = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
+        self.main_layout = BoxLayout(orientation='vertical', padding=get_screen_padding(), spacing=dp(10))
         
         self.scroll = ScrollView(size_hint=(1, 1))
         self.top_box = BoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None)
@@ -1090,7 +1170,7 @@ class Menu(Screen):
         sl.add_widget(lb)
         c.add_widget(sl)
         
-        c.add_widget(Button(text="CLOSE", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CLOSE", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -1108,12 +1188,15 @@ class Menu(Screen):
     def do_pip_reset(self, p):
         MarioData["Pip_Progress"] = {}
         MarioData["Timers"] = {"Cardio": {}}
+        MarioData["W5_Goals"] = {}
         MarioData["W5_Random"] = {}
         MarioData["Selections"] = {}
         MarioData["Swaps"] = {}
         save_d()
         p.dismiss()
-        self.manager.get_screen('day').refresh_buttons() 
+        self.manager.get_screen('day').refresh_buttons()
+        if self.manager.current in ('work', 'warm'):
+            self.manager.current = 'menu'
 
     def confirm_reset(self, i): 
         self.confirm_dialog("NEW USER", "WARNING:\nDelete all saved data?", self.do_reset, is_warning=True)
@@ -1132,8 +1215,8 @@ class Menu(Screen):
         c.add_widget(l)
         
         b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-        b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: yes_action(p)))
-        b.add_widget(Button(text="NO", on_release=p.dismiss))
+        b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: yes_action(p)))
+        b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
         c.add_widget(b)
         
         p.content = c
@@ -1163,6 +1246,7 @@ class BodyweightMonitor(BaseScroll):
             "weight": weight,
             "unit": unit
         })
+        sync_stats_bodyweight()
         save_d()
         popup.dismiss()
         self.render_monitor()
@@ -1184,6 +1268,7 @@ class BodyweightMonitor(BaseScroll):
         log = MarioData.setdefault("Bodyweight_Log", [])
         if 0 <= raw_idx < len(log):
             log[raw_idx] = {"date": date_str, "weight": weight, "unit": unit}
+            sync_stats_bodyweight()
             save_d()
         popup.dismiss()
         self.render_monitor()
@@ -1205,8 +1290,8 @@ class BodyweightMonitor(BaseScroll):
         l.bind(size=l.setter('text_size'))
         c.add_widget(l)
         b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-        b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: self._do_delete(raw_idx, p)))
-        b.add_widget(Button(text="NO", on_release=p.dismiss))
+        b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: self._do_delete(raw_idx, p)))
+        b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
         c.add_widget(b)
         p.content = c
         p.open()
@@ -1215,6 +1300,7 @@ class BodyweightMonitor(BaseScroll):
         log = MarioData.get("Bodyweight_Log", [])
         if 0 <= raw_idx < len(log):
             log.pop(raw_idx)
+            sync_stats_bodyweight()
             save_d()
         popup.dismiss()
         self.render_monitor()
@@ -1228,16 +1314,15 @@ class BodyweightMonitor(BaseScroll):
         self.add_lbl("BODYWEIGHT MONITOR", '24sp', True, WHITE)
 
         top_row = BoxLayout(size_hint_y=None, height=dp(52), spacing=dp(10))
-        btn_add = Button(text="+ LOG BODYWEIGHT", font_size='16sp', background_color=GREEN, size_hint_x=0.62)
+        btn_add = Button(text="+ LOG BODYWEIGHT", font_size=BTN_TEXT_SIZE, background_color=GREEN, size_hint_x=0.62)
         btn_add.bind(on_release=self.open_add_popup)
         top_row.add_widget(btn_add)
 
-        btn_unit = Button(text=f"UNIT: {unit.upper()}", font_size='16sp', background_color=BLUE, size_hint_x=0.38)
+        btn_unit = Button(text=f"UNIT: {unit.upper()}", font_size=BTN_TEXT_SIZE, background_color=BLUE, size_hint_x=0.38)
         btn_unit.bind(on_release=self.toggle_display_unit)
         top_row.add_widget(btn_unit)
         self.content.add_widget(top_row)
 
-        # Summary block
         today = datetime.date.today()
         cur_week_start = today - datetime.timedelta(days=today.weekday())
         cur_week_info = next((wk for wk in weeks if wk["week_start"] == cur_week_start), None)
@@ -1250,20 +1335,21 @@ class BodyweightMonitor(BaseScroll):
             summary_lines = [f"Latest: {fmt_w1(latest_val)} {unit} ({entries[-1][1]['date']}) | Change: {sign}{fmt_w1(diff)} {unit}"]
             if cur_week_info:
                 ws, we = cur_week_info["week_start"], cur_week_info["week_end"]
+                cnt_txt = "1 log" if cur_week_info['count'] == 1 else f"{cur_week_info['count']} logs"
                 summary_lines.append(
-                    f"This Week Avg ({ws.strftime('%b %d')}-{we.strftime('%b %d')}): {fmt_w1(cur_week_info['avg'])} {unit} ({cur_week_info['count']} logs)"
+                    f"This Week Avg ({ws.strftime('%b %d')}-{we.strftime('%b %d')}): {fmt_w1(cur_week_info['avg'])} {unit} ({cnt_txt})"
                 )
             elif weeks:
                 lw = weeks[-1]
                 ws, we = lw["week_start"], lw["week_end"]
+                cnt_txt = "1 log" if lw['count'] == 1 else f"{lw['count']} logs"
                 summary_lines.append(
-                    f"Latest Week Avg ({ws.strftime('%b %d')}-{we.strftime('%b %d')}): {fmt_w1(lw['avg'])} {unit} ({lw['count']} logs)"
+                    f"Latest Week Avg ({ws.strftime('%b %d')}-{we.strftime('%b %d')}): {fmt_w1(lw['avg'])} {unit} ({cnt_txt})"
                 )
             self.add_lbl("\n".join(summary_lines), '15sp', True, YELLOW)
         else:
             self.add_lbl("Log your bodyweight to track daily trends and Mon-Sun weekly averages.", '15sp', False, (0.8, 0.8, 0.8, 1))
 
-        # Graph 1: Bodyweight Over Time
         self.add_lbl(f"BODYWEIGHT OVER TIME ({unit.upper()})", '17sp', True, CYAN)
         daily_pts = [(dt, bw_entry_to_unit(entry, unit), dt.strftime("%m/%d")) for _, entry, dt in entries]
         daily_graph = LineGraph(
@@ -1276,7 +1362,6 @@ class BodyweightMonitor(BaseScroll):
         )
         self.content.add_widget(daily_graph)
 
-        # Graph 2: Weekly Average Over Time (Mon-Sun)
         self.add_lbl(f"WEEKLY AVERAGE OVER TIME (MON-SUN, {unit.upper()})", '17sp', True, GREEN)
         weekly_pts = [(wk["week_start"], wk["avg"], wk["week_start"].strftime("%m/%d")) for wk in weeks]
         weekly_graph = LineGraph(
@@ -1289,7 +1374,6 @@ class BodyweightMonitor(BaseScroll):
         )
         self.content.add_widget(weekly_graph)
 
-        # Weekly Averages Breakdown (newest week first)
         if weeks:
             self.add_lbl("WEEKLY AVERAGES (MON-SUN)", '17sp', True, CYAN)
             for wk in reversed(weeks):
@@ -1298,7 +1382,6 @@ class BodyweightMonitor(BaseScroll):
                 range_str = f"{ws.strftime('%b %d')} - {we.strftime('%b %d, %Y')}"
                 self.add_lbl(f"{range_str}: {fmt_w1(wk['avg'])} {unit} ({cnt_txt})", '15sp', False, WHITE)
 
-        # Past Inputs List (newest first)
         self.add_lbl("BODYWEIGHT HISTORY", '17sp', True, CYAN)
         if not entries:
             self.add_lbl("No entries recorded yet.", '15sp', False, (0.7, 0.7, 0.7, 1))
@@ -1368,6 +1451,9 @@ class DaySel(BaseScreen):
         self.active_week = None
         self.show_w()
 
+    def on_enter(self):
+        self.refresh_buttons()
+
     def go_back(self, i=None):
         if self.active_week:
             self.show_w()
@@ -1382,11 +1468,11 @@ class DaySel(BaseScreen):
         box = BoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, padding=dp(10))
         box.bind(minimum_height=box.setter('height'))
         
-        box.add_widget(Label(text="SELECT WEEK", font_size='20sp', size_hint_y=None, height=dp(60)))
+        box.add_widget(Label(text="SELECT WEEK", font_size='20sp', bold=True, size_hint_y=None, height=dp(60)))
         
         for idx in range(1, 6):
-            btn_color = GREEN if self.is_week_complete(idx) else [1,1,1,1] 
-            b = Button(text=f"WEEK {idx}", size_hint_y=None, height=dp(60), background_color=btn_color)
+            btn_color = GREEN if self.is_week_complete(idx) else GRAY
+            b = Button(text=f"WEEK {idx}", font_size='18sp', size_hint_y=None, height=dp(60), background_color=btn_color)
             b.bind(on_release=lambda x, w=idx: self.show_d(w))
             box.add_widget(b)
             
@@ -1401,11 +1487,11 @@ class DaySel(BaseScreen):
         box = BoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None, padding=dp(10))
         box.bind(minimum_height=box.setter('height'))
         
-        box.add_widget(Label(text=f"WEEK {w}", font_size='20sp', size_hint_y=None, height=dp(60)))
+        box.add_widget(Label(text=f"WEEK {w}", font_size='20sp', bold=True, size_hint_y=None, height=dp(60)))
         
         for d in ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"]:
-            btn_color = GREEN if is_day_complete(w, d) else [1,1,1,1] 
-            b = Button(text=d, size_hint_y=None, height=dp(60), background_color=btn_color)
+            btn_color = GREEN if is_day_complete(w, d) else GRAY
+            b = Button(text=d, font_size='18sp', size_hint_y=None, height=dp(60), background_color=btn_color)
             b.bind(on_release=lambda x, day=d: self.handle_day_click(w, day))
             box.add_widget(b)
             
@@ -1445,6 +1531,7 @@ class DaySel(BaseScreen):
         ws.curr_d = d
         ws.sel = []
         ws.w5_selection_done = False
+        ws.scroll.scroll_y = 1
         if self.manager.current == 'work':
             ws.render(w, d)
         else:
@@ -1509,17 +1596,18 @@ class CustomSel(BaseScreen):
         self.scroll.add_widget(self.content)
         self.content_area.add_widget(self.scroll)
 
-        action_bar = BoxLayout(size_hint_y=None, height=dp(60), spacing=dp(10))
-        self.btn_clear = Button(text="CLEAR", size_hint_x=0.35, background_color=RED)
+        action_bar = BoxLayout(size_hint_y=None, height=dp(55), spacing=dp(10))
+        self.btn_clear = Button(text="CLEAR", font_size=BTN_TEXT_SIZE, size_hint_x=0.35, background_color=RED)
         self.btn_clear.bind(on_release=self.clear_selections)
         action_bar.add_widget(self.btn_clear)
 
-        self.btn_start = Button(text="START WORKOUT", size_hint_x=0.65, background_color=GRAY)
+        self.btn_start = Button(text="START WORKOUT", font_size=BTN_TEXT_SIZE, size_hint_x=0.65, background_color=GRAY)
         self.btn_start.bind(on_release=self.start_workout)
         action_bar.add_widget(self.btn_start)
         self.main_layout.add_widget(action_bar, index=1)
 
     def on_enter(self):
+        self.scroll.scroll_y = 1
         self.ex_buttons = {}
         self.content.clear_widgets()
 
@@ -1538,6 +1626,7 @@ class CustomSel(BaseScreen):
             ]:
                 b = Button(
                     text=label_txt,
+                    font_size=BTN_TEXT_SIZE,
                     size_hint_y=None,
                     height=dp(50),
                     background_color=BLUE if key_val in self.selected_exercises else GRAY
@@ -1556,6 +1645,7 @@ class CustomSel(BaseScreen):
                     for sub_ex in sub_list:
                         b = Button(
                             text=sub_ex,
+                            font_size=BTN_TEXT_SIZE,
                             size_hint_y=None,
                             height=dp(50),
                             background_color=BLUE if sub_ex in self.selected_exercises else GRAY
@@ -1631,8 +1721,8 @@ class CustomSel(BaseScreen):
         c.add_widget(l)
 
         b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-        b.add_widget(Button(text="START FRESH", background_color=RED, on_release=lambda x: [p.dismiss(), self._launch_custom(reset=True)]))
-        b.add_widget(Button(text="RESUME", background_color=GREEN, on_release=lambda x: [p.dismiss(), self._launch_custom(reset=False)]))
+        b.add_widget(Button(text="START FRESH", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: [p.dismiss(), self._launch_custom(reset=True)]))
+        b.add_widget(Button(text="RESUME", font_size=BTN_TEXT_SIZE, background_color=GREEN, on_release=lambda x: [p.dismiss(), self._launch_custom(reset=False)]))
         c.add_widget(b)
         p.content = c
         p.open()
@@ -1659,19 +1749,19 @@ class CustomWorkView(BaseScreen):
         self.cd_timer_bar = Label(text="CARDIO READY", font_size='20sp', bold=True, color=BLUE, size_hint_y=None, height=dp(35))
 
         top_btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        top_btns.add_widget(Button(text="RESET SETS", size_hint_x=0.5, background_color=RED, on_release=self.reset_custom_sets))
-        top_btns.add_widget(Button(text="INSTRUCTIONS", size_hint_x=0.5, on_release=self.show_instructions))
+        top_btns.add_widget(Button(text="RESET SETS", font_size=BTN_TEXT_SIZE, size_hint_x=0.5, background_color=RED, on_release=self.reset_custom_sets))
+        top_btns.add_widget(Button(text="INSTRUCTIONS", font_size=BTN_TEXT_SIZE, size_hint_x=0.5, on_release=self.show_instructions))
         self.main_layout.add_widget(top_btns)
         
-        nb = Button(text="Personal Notes", size_hint_y=None, height=dp(50))
+        nb = Button(text="Personal Notes", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
         nb.bind(on_release=self.go_to_notes)
         self.main_layout.add_widget(nb)
         
         self.nav_bar = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        self.back_btn = Button(text="Back", background_color=BLUE, on_release=self.safe_exit)
+        self.back_btn = Button(text="Back", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=self.safe_exit)
         self.nav_bar.add_widget(self.back_btn)
         
-        self.menu_btn = Button(text="Main Menu", background_color=BLUE, on_release=lambda x: self.safe_exit(target='menu'))
+        self.menu_btn = Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: self.safe_exit(target='menu'))
         self.nav_bar.add_widget(self.menu_btn)
         self.main_layout.add_widget(self.nav_bar)
 
@@ -1720,7 +1810,7 @@ class CustomWorkView(BaseScreen):
         sl.add_widget(lb)
         c.add_widget(sl)
         
-        c.add_widget(Button(text="CLOSE", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CLOSE", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -1730,6 +1820,7 @@ class CustomWorkView(BaseScreen):
 
     def load_workout(self, exercises):
         self.custom_exercises = exercises
+        self.scroll.scroll_y = 1
         if self.manager and self.manager.current == 'custom_work':
             Clock.unschedule(self.update_wl_timer)
             Clock.unschedule(self.update_cd_timer)
@@ -1750,12 +1841,14 @@ class CustomWorkView(BaseScreen):
         self.update_wl_timer(0)
 
     def update_wl_timer(self, dt):
-        timers = MarioData.get("Timers", {})
-        end_time = timers.get("Global_Rest") if timers.get("Global_Rest_Context") == "Custom" else None
-        if end_time:
-            self.timer_seconds = int(end_time - time.time())
-        else:
-            self.timer_seconds -= 1
+        end_time = get_active_rest_end("Custom")
+        if end_time is None:
+            Clock.unschedule(self.update_wl_timer)
+            self.timer_running = False
+            self.wl_timer_bar.text = "REST TIMER READY"
+            self.wl_timer_bar.color = BLUE
+            return
+        self.timer_seconds = int(end_time - time.time())
 
         if self.timer_seconds <= 0:
             self.wl_timer_bar.color = RED
@@ -1774,8 +1867,8 @@ class CustomWorkView(BaseScreen):
             l.bind(size=l.setter('text_size'))
             c.add_widget(l)
             b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-            b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: [p.dismiss(), self.start_cardio()]))
-            b.add_widget(Button(text="NO", on_release=p.dismiss))
+            b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: [p.dismiss(), self.start_cardio()]))
+            b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
             c.add_widget(b)
             p.content = c
             p.open()
@@ -1822,6 +1915,8 @@ class CustomWorkView(BaseScreen):
             self.c_btn.text = "START CARDIO"
 
     def is_all_pips_done(self):
+        if not self.custom_exercises:
+            return False
         for ex_raw in self.custom_exercises:
             if "|" in ex_raw:
                 ml_name, intensity = ex_raw.split("|")
@@ -1913,7 +2008,7 @@ class CustomWorkView(BaseScreen):
                     seen_mls.append(ml_name)
 
         for ml_name in seen_mls:
-            b_warm = Button(text=f"RESET {ml_name.upper()} WARM UP", size_hint_y=None, height=dp(50))
+            b_warm = Button(text=f"RESET {ml_name.upper()} WARM UP", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
             b_warm.bind(on_release=lambda x, ml=ml_name: [self.reset_custom_warmup(ml), self.render_custom(), p.dismiss()])
             g.add_widget(b_warm)
 
@@ -1926,7 +2021,7 @@ class CustomWorkView(BaseScreen):
                 k = f"Custom_{ex_raw}"
                 name = ex_raw
                 
-            b = Button(text=f"RESET {name}", size_hint_y=None, height=dp(50))
+            b = Button(text=f"RESET {name}", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
             b.bind(on_release=lambda x, fk=k: [
                 MarioData["Pip_Progress"].update({fk: [False]*len(MarioData["Pip_Progress"].get(fk, []))}), 
                 clear_global_rest(only_if_key=fk, only_if_ctx="Custom"), 
@@ -1936,7 +2031,7 @@ class CustomWorkView(BaseScreen):
             ])
             g.add_widget(b)
 
-        rc = Button(text="RESET CARDIO", size_hint_y=None, height=dp(50), background_color=GRAY)
+        rc = Button(text="RESET CARDIO", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), background_color=GRAY)
         rc.bind(on_release=lambda x: [
             Clock.unschedule(self.update_cd_timer), 
             setattr(self, 'cardio_seconds', -300), 
@@ -1953,7 +2048,7 @@ class CustomWorkView(BaseScreen):
         
         scr.add_widget(g)
         c.add_widget(scr)
-        c.add_widget(Button(text="CANCEL", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CANCEL", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -1986,12 +2081,11 @@ class CustomWorkView(BaseScreen):
         self.main_layout.add_widget(self.cd_timer_bar, index=len(self.main_layout.children)-1)
         self.main_layout.add_widget(self.wl_timer_bar, index=len(self.main_layout.children)-1)
 
-        timers = MarioData.get("Timers", {})
-        t_wl = timers.get("Global_Rest") if timers.get("Global_Rest_Context") == "Custom" else None
+        t_wl = get_active_rest_end("Custom")
         if not is_complete and t_wl:
             self.start_wl_timer(int(t_wl - time.time()), save=False)
             
-        t_cd = timers.get("Cardio", {}).get("Custom")
+        t_cd = MarioData.get("Timers", {}).get("Cardio", {}).get("Custom")
         if t_cd: 
             self.cardio_seconds = int(1200 - (t_cd - time.time()))
             self.start_cardio(save=False)
@@ -2009,8 +2103,9 @@ class CustomWorkView(BaseScreen):
                 if ml_name not in shown_warmups:
                     shown_warmups.add(ml_name)
                     warmup_key = f"Warmup_Custom_{ml_name}"
-                    warm_done = all(MarioData["Pip_Progress"].get(warmup_key, [False])) and len(MarioData["Pip_Progress"].get(warmup_key, [])) > 0
-                    wb = Button(text=f"WARMUP: {ml_name.upper()}", size_hint_y=None, height=dp(50), background_color=GREEN if warm_done else GRAY)
+                    warm_pips = MarioData["Pip_Progress"].get(warmup_key, [])
+                    warm_done = len(warm_pips) >= 3 and all(warm_pips[:3])
+                    wb = Button(text=f"WARMUP: {ml_name.upper()}", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), background_color=GREEN if warm_done else GRAY)
                     wb.bind(on_release=lambda x, lft_name=ml_name: [
                         App.get_running_app().root.get_screen('warm').load(lft_name, 0, "Custom", back_target='custom_work'),
                         setattr(self.manager, 'current', 'warm')
@@ -2082,6 +2177,7 @@ class CustomWorkView(BaseScreen):
         
         self.c_btn = Button(
             text="RESTART CARDIO" if self.cardio_running else "START CARDIO",
+            font_size=BTN_TEXT_SIZE,
             size_hint_y=None,
             height=dp(50),
             background_color=GREEN if self.cardio_running else GRAY
@@ -2094,6 +2190,7 @@ class WorkView(BaseScreen):
     def __init__(self, **kw):
         self.back_target = 'day'
         self.curr_w, self.curr_d = 1, "Monday"
+        self._last_rendered_ctx = None
         self.timer_seconds, self.timer_running = 0, False
         self.cardio_seconds, self.cardio_running = -300, False
         super().__init__(**kw)
@@ -2107,26 +2204,27 @@ class WorkView(BaseScreen):
         self.content = GridLayout(cols=1, spacing=dp(10), size_hint_y=None, padding=[0,dp(10),0,dp(10)])
         self.content.bind(minimum_height=self.content.setter('height'))
         self.scroll.add_widget(self.content)
-        self.main_layout.add_widget(self.scroll)
         
         self.wl_timer_bar = Label(text="REST TIMER READY", font_size='20sp', bold=True, color=BLUE, size_hint_y=None, height=dp(35))
         self.cd_timer_bar = Label(text="CARDIO READY", font_size='20sp', bold=True, color=BLUE, size_hint_y=None, height=dp(35))
         
-        top_btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        top_btns.add_widget(Button(text="RESET SETS", size_hint_x=0.5, background_color=RED, on_release=self.reset_set_menu))
-        top_btns.add_widget(Button(text="INSTRUCTIONS", size_hint_x=0.5, on_release=self.show_instructions))
-        self.main_layout.add_widget(top_btns)
+        self.top_btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
+        self.top_btns.add_widget(Button(text="RESET SETS", font_size=BTN_TEXT_SIZE, size_hint_x=0.5, background_color=RED, on_release=self.reset_set_menu))
+        self.top_btns.add_widget(Button(text="INSTRUCTIONS", font_size=BTN_TEXT_SIZE, size_hint_x=0.5, on_release=self.show_instructions))
         
-        nb = Button(text="Personal Notes", size_hint_y=None, height=dp(50))
-        nb.bind(on_release=self.go_to_notes)
-        self.main_layout.add_widget(nb)
+        self.notes_btn = Button(text="Personal Notes", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
+        self.notes_btn.bind(on_release=self.go_to_notes)
         
         self.nav_bar = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        self.back_btn = Button(text="Back", background_color=BLUE, on_release=self.safe_exit)
+        self.back_btn = Button(text="Back", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=self.safe_exit)
         self.nav_bar.add_widget(self.back_btn)
         
-        self.menu_btn = Button(text="Main Menu", background_color=BLUE, on_release=lambda x: self.safe_exit(target='menu'))
+        self.menu_btn = Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: self.safe_exit(target='menu'))
         self.nav_bar.add_widget(self.menu_btn)
+
+        self.main_layout.add_widget(self.scroll)
+        self.main_layout.add_widget(self.top_btns)
+        self.main_layout.add_widget(self.notes_btn)
         self.main_layout.add_widget(self.nav_bar)
 
     def add_lbl(self, t, b=False, c=WHITE):
@@ -2154,10 +2252,12 @@ class WorkView(BaseScreen):
 
     def edit_w5_pr_goal(self, lft):
         curr_goal = MarioData.get("W5_Goals", {}).get(lft, MarioData["PRs"].get(lft, 0) * 1.05)
+        disp_goal = fmt_w(rnd_display(to_display_val(curr_goal)))
         UpdatePopup(
             f"{lft} PR WEIGHT ({get_unit().upper()})",
             lambda val, pop: self.save_w5_pr_goal(lft, val, pop),
-            hint_text=f"Current: {fmt_w(rnd_display(to_display_val(curr_goal)))} {get_unit()}"
+            hint_text=f"Current: {disp_goal} {get_unit()}",
+            initial_text=disp_goal
         ).open()
 
     def save_w5_pr_goal(self, lft, text, p):
@@ -2178,8 +2278,8 @@ class WorkView(BaseScreen):
         c.add_widget(l)
         
         b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-        b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: self.re_randomize_w5(target, p)))
-        b.add_widget(Button(text="NO", on_release=p.dismiss))
+        b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: self.re_randomize_w5(target, p)))
+        b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
         c.add_widget(b)
         
         p.content = c
@@ -2218,13 +2318,13 @@ class WorkView(BaseScreen):
         g.bind(minimum_height=g.setter('height'))
 
         for mg, ex in items:
-            b = Button(text=f"{mg}: {ex}", size_hint_y=None, height=dp(50))
+            b = Button(text=f"{mg}: {ex}", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
             b.bind(on_release=lambda x, m=mg, e=ex: [p.dismiss(), self.open_swap_choices(m, e)])
             g.add_widget(b)
 
         scr.add_widget(g)
         c.add_widget(scr)
-        c.add_widget(Button(text="CANCEL", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CANCEL", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -2264,13 +2364,13 @@ class WorkView(BaseScreen):
         else:
             for alt in options:
                 label_txt = f"{alt} (Default)" if alt == orig_ex else alt
-                b = Button(text=label_txt, size_hint_y=None, height=dp(50))
+                b = Button(text=label_txt, font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
                 b.bind(on_release=lambda x, new_ex=alt: self.apply_accessory_swap(mg, curr_ex, new_ex, p))
                 g.add_widget(b)
 
         scr.add_widget(g)
         c.add_widget(scr)
-        c.add_widget(Button(text="CANCEL", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CANCEL", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -2341,7 +2441,7 @@ class WorkView(BaseScreen):
         sl.add_widget(lb)
         c.add_widget(sl)
         
-        c.add_widget(Button(text="CLOSE", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CLOSE", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -2362,12 +2462,14 @@ class WorkView(BaseScreen):
     
     def update_wl_timer(self, dt):
         ctx = f"{self.curr_w}_{self.curr_d}"
-        timers = MarioData.get("Timers", {})
-        end_time = timers.get("Global_Rest") if timers.get("Global_Rest_Context") == ctx else None
-        if end_time: 
-            self.timer_seconds = int(end_time - time.time())
-        else: 
-            self.timer_seconds -= 1 
+        end_time = get_active_rest_end(ctx)
+        if end_time is None:
+            Clock.unschedule(self.update_wl_timer)
+            self.timer_running = False
+            self.wl_timer_bar.text = "REST TIMER READY"
+            self.wl_timer_bar.color = BLUE
+            return
+        self.timer_seconds = int(end_time - time.time())
             
         if self.timer_seconds <= 0: 
             self.wl_timer_bar.color = RED
@@ -2386,8 +2488,8 @@ class WorkView(BaseScreen):
             l.bind(size=l.setter('text_size'))
             c.add_widget(l)
             b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-            b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: [p.dismiss(), self.start_cardio()]))
-            b.add_widget(Button(text="NO", on_release=p.dismiss))
+            b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: [p.dismiss(), self.start_cardio()]))
+            b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
             c.add_widget(b)
             p.content = c
             p.open()
@@ -2436,65 +2538,7 @@ class WorkView(BaseScreen):
             self.c_btn.text = "START CARDIO"
 
     def is_all_pips_done(self):
-        w, d = self.curr_w, self.curr_d
-        keys = []
-        ml = {"Monday": "Deadlift", "Wednesday": "Bench Press", "Friday": "Squat"}.get(d)
-        
-        if w == 5:
-            if d == "Wednesday": ml = "Deadlift"
-            elif d == "Thursday": ml = "Bench Press"
-            elif d == "Friday": ml = "Squat"
-            else: ml = None
-            
-        if ml:
-            keys.append((f"Warmup_{w}_{d}_{ml}", 3 if w!=5 else 4))
-            if w != 5:
-                keys.append((f"{w}_{d}_{ml}_Str", 3))
-                keys.append((f"{w}_{d}_{ml}_Vol", 3))
-            else:
-                keys.append((f"{w}_{d}_{ml}_PR", 1))
-                
-        if w == 5 and d in ["Monday", "Tuesday"]:
-            sel_key = f"{w}_{d}"
-            selected = MarioData.get("Selections", {}).get(sel_key, [])
-            for ex in selected: 
-                if ex == "Abduction & adduction":
-                    keys.append((f"{w}_{d}_Abduction", 3))
-                    keys.append((f"{w}_{d}_Adduction", 3))
-                else:
-                    keys.append((f"{w}_{d}_{ex}", 3))
-        elif w == 5:
-            rands = MarioData.get("W5_Random", {}).get(d, [])
-            for ex in rands: 
-                if ex == "Abduction & adduction":
-                    keys.append((f"{w}_{d}_Abduction", 3))
-                    keys.append((f"{w}_{d}_Adduction", 3))
-                else:
-                    keys.append((f"{w}_{d}_{ex}", 3))
-        else:
-            acc, tp = get_day_accessories(w, d)
-            if acc:
-                for ex in acc.values(): 
-                    if ex == "Abduction & adduction":
-                        keys.append((f"{w}_{d}_Abduction", 4))
-                        keys.append((f"{w}_{d}_Adduction", 4))
-                    else:
-                        keys.append((f"{w}_{d}_{ex}", 4))
-
-        for k, required in keys:
-            if k == "Warmup_5_Thursday_Bench Press":
-                 if k not in MarioData["Pip_Progress"]: 
-                     return False
-                 pips = MarioData["Pip_Progress"][k]
-                 if len(pips) < 4 or not all(pips[:4]): 
-                     return False
-            else:
-                if k not in MarioData["Pip_Progress"]: 
-                    return False
-                pips = MarioData["Pip_Progress"][k]
-                if len(pips) < required or not all(pips[:required]): 
-                    return False
-        return True
+        return is_day_complete(self.curr_w, self.curr_d)
 
     def handle_pip(self, instance, pip_key, index, rest_time, is_last_of_ex=False):
         if pip_key not in MarioData["Pip_Progress"]: 
@@ -2557,8 +2601,8 @@ class WorkView(BaseScreen):
         c.add_widget(l)
         
         b = BoxLayout(spacing=dp(10), size_hint_y=None, height=dp(50))
-        b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: self.do_reset_w5_selection(p)))
-        b.add_widget(Button(text="NO", on_release=p.dismiss))
+        b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: self.do_reset_w5_selection(p)))
+        b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
         c.add_widget(b)
         
         p.content = c
@@ -2580,15 +2624,22 @@ class WorkView(BaseScreen):
         save_d()
         self.w5_selection_done = False
         self.sel = []
+        self.scroll.scroll_y = 1
         self.render(self.curr_w, self.curr_d)
         
     def re_randomize_w5(self, d, p):
+        old_rands = list(MarioData.get("W5_Random", {}).get(d, []))
         if d in MarioData.get("W5_Random", {}): 
             del MarioData["W5_Random"][d]
-        for k in list(MarioData["Pip_Progress"].keys()):
-            if k.startswith(f"5_{d}_"): 
-                del MarioData["Pip_Progress"][k]
-        clear_global_rest(only_if_ctx=f"5_{d}")
+        removed_keys = []
+        for ex in old_rands:
+            if ex == "Abduction & adduction":
+                removed_keys.extend([f"5_{d}_Abduction", f"5_{d}_Adduction"])
+            else:
+                removed_keys.append(f"5_{d}_{ex}")
+        for k in removed_keys:
+            MarioData["Pip_Progress"].pop(k, None)
+        clear_global_rest(only_if_key=removed_keys, only_if_ctx=f"5_{d}")
         save_d()
         p.dismiss()
         self.w5_random_exercises = []
@@ -2624,7 +2675,7 @@ class WorkView(BaseScreen):
             warm_ml = {"Monday": "Deadlift", "Wednesday": "Bench Press", "Friday": "Squat"}.get(d)
         
         if warm_ml:
-            b_warm = Button(text="RESET WARM UP", size_hint_y=None, height=dp(50))
+            b_warm = Button(text="RESET WARM UP", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
             b_warm.bind(on_release=lambda x, ml=warm_ml: [self.reset_day_warmup(w, d, ml), self.render(w, d), p.dismiss()])
             g.add_widget(b_warm)
         
@@ -2664,7 +2715,7 @@ class WorkView(BaseScreen):
                          ex_keys.append((v, f"{w}_{d}_{v}"))
                              
         for name, key in ex_keys:
-            b = Button(text=f"RESET {name}", size_hint_y=None, height=dp(50))
+            b = Button(text=f"RESET {name}", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
             b.bind(on_release=lambda x, fk=key: [
                 MarioData["Pip_Progress"].update({fk: [False]*len(MarioData["Pip_Progress"].get(fk, []))}),
                 clear_global_rest(only_if_key=fk, only_if_ctx=ctx),
@@ -2674,7 +2725,7 @@ class WorkView(BaseScreen):
             ])
             g.add_widget(b)
             
-        rc = Button(text="RESET CARDIO", size_hint_y=None, height=dp(50), background_color=GRAY)
+        rc = Button(text="RESET CARDIO", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), background_color=GRAY)
         rc.bind(on_release=lambda x: [
             Clock.unschedule(self.update_cd_timer),
             setattr(self, 'cardio_seconds', -300),
@@ -2691,7 +2742,7 @@ class WorkView(BaseScreen):
         
         scr.add_widget(g)
         c.add_widget(scr)
-        c.add_widget(Button(text="CANCEL", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        c.add_widget(Button(text="CANCEL", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -2699,7 +2750,22 @@ class WorkView(BaseScreen):
         if is_day_complete(5, "Friday"): 
             App.get_running_app().root.get_screen('menu').init_pip_reset(None)
 
+    def toggle_w5_deload(self, instance, ex, sel_key):
+        if ex in self.sel:
+            self.sel.remove(ex)
+            instance.background_color = GRAY
+        else:
+            self.sel.append(ex)
+            instance.background_color = BLUE
+        self.save_selection_state(sel_key, 4)
+        if self.w5_selection_done:
+            self.scroll.scroll_y = 1
+            self.render(self.curr_w, self.curr_d)
+
     def render(self, w, d):
+        if self._last_rendered_ctx != (w, d):
+            self.scroll.scroll_y = 1
+            self._last_rendered_ctx = (w, d)
         self.curr_w, self.curr_d = w, d
         self.content.clear_widgets()
         self.timer_seconds = 0
@@ -2717,11 +2783,6 @@ class WorkView(BaseScreen):
         self.cardio_running = False
         self.cd_timer_bar.text = "CARDIO READY"
         self.cd_timer_bar.color = BLUE
-        
-        if self.wl_timer_bar.parent: 
-            self.main_layout.remove_widget(self.wl_timer_bar)
-        if self.cd_timer_bar.parent: 
-            self.main_layout.remove_widget(self.cd_timer_bar)
         
         Clock.unschedule(self.update_wl_timer)
         Clock.unschedule(self.update_cd_timer)
@@ -2741,8 +2802,9 @@ class WorkView(BaseScreen):
              saved = MarioData.get("Selections", {}).get(sel_key)
              
              if saved: 
-                 self.sel = saved
-                 self.w5_selection_done = True
+                 self.sel = list(saved)
+                 if len(self.sel) == 4:
+                     self.w5_selection_done = True
                  
              if not getattr(self, 'w5_selection_done', False): 
                  is_selection_mode = True
@@ -2750,8 +2812,14 @@ class WorkView(BaseScreen):
                  for m, ex in CATS[f"{tp} BODY"].items():
                      self.add_lbl(m, True, YELLOW)
                      for e in ex:
-                         b = Button(text=f"[x] {e}" if e in self.sel else e, size_hint_y=None, height=dp(50))
-                         b.bind(on_release=lambda i, x=e: [self.sel.remove(x) if x in self.sel else self.sel.append(x), self.save_selection_state(sel_key, 4), self.render(w,d)])
+                         b = Button(
+                             text=e,
+                             font_size=BTN_TEXT_SIZE,
+                             size_hint_y=None,
+                             height=dp(50),
+                             background_color=BLUE if e in self.sel else GRAY
+                         )
+                         b.bind(on_release=lambda inst, x=e, sk=sel_key: self.toggle_w5_deload(inst, x, sk))
                          self.content.add_widget(b)
              else:
                  for x in self.sel: 
@@ -2760,7 +2828,7 @@ class WorkView(BaseScreen):
                         acc_l.append(("Adduction", calc_working_weight(MarioData['Accessory_Weights'].get("Adduction",0), 0.6), "3x10", 120, "(60%) | 2m rest", x))
                     else:
                         acc_l.append((x, calc_working_weight(MarioData['Accessory_Weights'].get(x,0), 0.6), "3x10", 120, "(60%) | 2m rest", x))
-                 self.content.add_widget(Button(text="Change Selections", size_hint_y=None, height=dp(50), on_release=self.reset_w5_selection))
+                 self.content.add_widget(Button(text="Change Selections", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=self.reset_w5_selection))
 
         elif w == 5:
              if d in MarioData.get("W5_Random", {}):
@@ -2778,13 +2846,14 @@ class WorkView(BaseScreen):
                  goal = rnd_display(to_display_val(MarioData["W5_Goals"][lft]))
              else:
                  goal = calc_working_weight(MarioData["PRs"].get(lft, 0), 1.05)
-             self.content.add_widget(Button(text="Randomize Accessories", size_hint_y=None, height=dp(50), on_release=lambda x: self.confirm_random_exit(d)))
+             self.content.add_widget(Button(text="Randomize Accessories", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=lambda x: self.confirm_random_exit(d)))
              self.add_lbl(f"PR ATTEMPT: {lft.upper()}", True, RED)
-             self.content.add_widget(Button(text="Edit PR Goal", size_hint_y=None, height=dp(50), on_release=lambda x, lft_name=lft: self.edit_w5_pr_goal(lft_name)))
+             self.content.add_widget(Button(text="Edit PR Goal", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=lambda x, lft_name=lft: self.edit_w5_pr_goal(lft_name)))
              
              warmup_key = f"Warmup_{w}_{d}_{lft}"
-             warm_done = all(MarioData["Pip_Progress"].get(warmup_key, [False])) and len(MarioData["Pip_Progress"].get(warmup_key, [])) > 0
-             wb = Button(text="WARMUP", size_hint_y=None, height=dp(50), background_color=GREEN if warm_done else GRAY)
+             warm_pips = MarioData["Pip_Progress"].get(warmup_key, [])
+             warm_done = len(warm_pips) >= 4 and all(warm_pips[:4])
+             wb = Button(text="WARMUP", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), background_color=GREEN if warm_done else GRAY)
              
              wb.bind(on_release=lambda x, lft_name=lft, curr_w=w, curr_d=d: [
                  App.get_running_app().root.get_screen('warm').load(lft_name, curr_w, curr_d, back_target='work'), 
@@ -2835,17 +2904,22 @@ class WorkView(BaseScreen):
                              wt_disp = to_display_val(raw_lbs)
                          acc_l.append((v, wt_disp, "4x10", 120, "| 2m rest", v))
 
+        self.main_layout.clear_widgets()
+        self.main_layout.add_widget(self.scroll)
         if not is_selection_mode:
-            self.main_layout.add_widget(self.cd_timer_bar, index=len(self.main_layout.children)-1)
-            self.main_layout.add_widget(self.wl_timer_bar, index=len(self.main_layout.children)-1)
+            self.main_layout.add_widget(self.wl_timer_bar)
+            self.main_layout.add_widget(self.cd_timer_bar)
+            self.main_layout.add_widget(self.top_btns)
+            self.main_layout.add_widget(self.notes_btn)
+        self.main_layout.add_widget(self.nav_bar)
 
+        if not is_selection_mode:
             curr_ctx = f"{w}_{d}"
-            timers = MarioData.get("Timers", {})
-            t_wl = timers.get("Global_Rest") if timers.get("Global_Rest_Context") == curr_ctx else None
+            t_wl = get_active_rest_end(curr_ctx)
             if not is_complete and t_wl: 
                 self.start_wl_timer(int(t_wl - time.time()), save=False)
             
-            t_cd = timers.get("Cardio", {}).get(curr_ctx)
+            t_cd = MarioData.get("Timers", {}).get("Cardio", {}).get(curr_ctx)
             if t_cd: 
                 self.cardio_seconds = int(1200 - (t_cd - time.time()))
                 self.start_cardio(save=False)
@@ -2853,8 +2927,9 @@ class WorkView(BaseScreen):
             if main_l and w != 5:
                 self.add_lbl(f"MAIN: {main_l[0][0].upper()}", True, CYAN)
                 warmup_key = f"Warmup_{w}_{d}_{main_l[0][0]}"
-                warm_done = all(MarioData["Pip_Progress"].get(warmup_key, [False])) and len(MarioData["Pip_Progress"].get(warmup_key, [])) > 0
-                wb = Button(text="WARMUP", size_hint_y=None, height=dp(50), background_color=GREEN if warm_done else GRAY)
+                warm_pips = MarioData["Pip_Progress"].get(warmup_key, [])
+                warm_done = len(warm_pips) >= 3 and all(warm_pips[:3])
+                wb = Button(text="WARMUP", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), background_color=GREEN if warm_done else GRAY)
                 
                 wb.bind(on_release=lambda x, lft_name=main_l[0][0], curr_w=w, curr_d=d: [
                     App.get_running_app().root.get_screen('warm').load(lft_name, curr_w, curr_d, back_target='work'), 
@@ -2885,7 +2960,7 @@ class WorkView(BaseScreen):
                 if w == 5: 
                     header = f"DELOAD: {tp}" if d in ["Monday", "Tuesday"] else "DELOAD: " + ("UPPER" if d == "Thursday" else "LOWER")
                 self.add_lbl(header, True, CYAN)
-                self.content.add_widget(Button(text="Change Accessory", size_hint_y=None, height=dp(50), on_release=self.open_swap_menu))
+                self.content.add_widget(Button(text="Change Accessory", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=self.open_swap_menu))
                 
                 for n, wt, rp, tm, det, k in acc_l:
                     pm = plt(wt, True) if n in ["Hip thrust", "RDLs"] else plt(wt, False) if n in ["Dips", "Pull ups"] else ""
@@ -2906,6 +2981,7 @@ class WorkView(BaseScreen):
             
             self.c_btn = Button(
                 text="RESTART CARDIO" if self.cardio_running else "START CARDIO",
+                font_size=BTN_TEXT_SIZE,
                 size_hint_y=None,
                 height=dp(50),
                 background_color=GREEN if self.cardio_running else GRAY
@@ -2915,7 +2991,7 @@ class WorkView(BaseScreen):
     
     def save_selection_state(self, key, limit):
         if len(self.sel) == limit: 
-            MarioData.setdefault("Selections", {})[key] = self.sel
+            MarioData.setdefault("Selections", {})[key] = list(self.sel)
             save_d()
             self.w5_selection_done = True
         else: 
@@ -2931,13 +3007,16 @@ class WarmupView(BaseScroll):
         self.timer_running = False
         
         top_btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        top_btns.add_widget(Button(text="RESET SETS", size_hint_x=0.5, background_color=RED, on_release=self.reset_warmup_popup))
-        top_btns.add_widget(Button(text="INSTRUCTIONS", size_hint_x=0.5, on_release=self.show_instructions))
+        top_btns.add_widget(Button(text="RESET SETS", font_size=BTN_TEXT_SIZE, size_hint_x=0.5, background_color=RED, on_release=self.reset_warmup_popup))
+        top_btns.add_widget(Button(text="INSTRUCTIONS", font_size=BTN_TEXT_SIZE, size_hint_x=0.5, on_release=self.show_instructions))
         self.main_layout.add_widget(top_btns, index=1)
         
-        nb = Button(text="Personal Notes", size_hint_y=None, height=dp(50))
+        nb = Button(text="Personal Notes", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50))
         nb.bind(on_release=self.go_to_notes)
         self.main_layout.add_widget(nb, index=1)
+
+        self.menu_btn = Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: setattr(self.manager, 'current', 'menu'))
+        self.nav_bar.add_widget(self.menu_btn)
         
         self.pips_state = []
         self.pip_buttons = []
@@ -2960,8 +3039,13 @@ class WarmupView(BaseScroll):
         t = "[b]WARMUP RULES[/b]\n\nPrepare the joints and CNS. Do not fatigue yourself."
         p = Popup(title="INSTRUCTIONS", size_hint=(0.9, 0.5))
         c = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
-        c.add_widget(Label(text=t, markup=True, halign='left', valign='top'))
-        c.add_widget(Button(text="CLOSE", size_hint_y=None, height=dp(50), on_release=p.dismiss))
+        sl = ScrollView()
+        lb = Label(text=t, markup=True, size_hint_y=None, halign='left', valign='top')
+        lb.bind(width=lambda *x: lb.setter('text_size')(lb, (lb.width, None)))
+        lb.bind(texture_size=lambda *x: lb.setter('height')(lb, lb.texture_size[1]))
+        sl.add_widget(lb)
+        c.add_widget(sl)
+        c.add_widget(Button(text="CLOSE", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=p.dismiss))
         p.content = c
         p.open()
 
@@ -2971,8 +3055,8 @@ class WarmupView(BaseScroll):
         
         c.add_widget(Label(text="Reset all warmup sets?", halign='center', font_size='20sp'))
         b = BoxLayout(spacing=dp(20), size_hint_y=None, height=dp(50))
-        b.add_widget(Button(text="YES", background_color=RED, on_release=lambda x: [p.dismiss(), self.reset_internal_state()]))
-        b.add_widget(Button(text="NO", on_release=p.dismiss))
+        b.add_widget(Button(text="YES", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=lambda x: [p.dismiss(), self.reset_internal_state()]))
+        b.add_widget(Button(text="NO", font_size=BTN_TEXT_SIZE, on_release=p.dismiss))
         c.add_widget(b)
         
         p.content = c
@@ -3084,8 +3168,7 @@ class WarmupView(BaseScroll):
             b.add_widget(row)
             self.content.add_widget(b)
 
-        timers = MarioData.get("Timers", {})
-        t_w = timers.get("Global_Rest") if timers.get("Global_Rest_Context") == self.ctx else None
+        t_w = get_active_rest_end(self.ctx)
         if all(self.pips_state) and self.pips_state:
              self.timer_bar.text = "WARMUP COMPLETE"
              self.timer_bar.color = GREEN
@@ -3110,6 +3193,8 @@ class WarmupView(BaseScroll):
             self.timer_bar.color = GREEN
             clear_global_rest(only_if_ctx=self.ctx)
             save_d()
+            if self.week == 5 and self.day == "Friday" and is_day_complete(5, "Friday"):
+                App.get_running_app().root.get_screen('work').check_cycle_reset()
         else: 
             self.run_timer(180)
 
@@ -3129,12 +3214,14 @@ class WarmupView(BaseScroll):
         self.update_timer(0)
 
     def update_timer(self, dt):
-        timers = MarioData.get("Timers", {})
-        end_time = timers.get("Global_Rest") if timers.get("Global_Rest_Context") == self.ctx else None
-        if end_time: 
-            self.timer_seconds = int(end_time - time.time())
-        else: 
-            self.timer_seconds -= 1
+        end_time = get_active_rest_end(self.ctx)
+        if end_time is None:
+            Clock.unschedule(self.update_timer)
+            self.timer_running = False
+            self.timer_bar.text = "REST TIMER READY"
+            self.timer_bar.color = BLUE
+            return
+        self.timer_seconds = int(end_time - time.time())
         
         if self.timer_seconds <= 0:
             self.timer_bar.color = RED
@@ -3151,6 +3238,7 @@ class UpdateList(BaseScroll):
         self.back_target = 'u_mg'
         super().__init__(**kw)
         self.current_exercises = []
+        self.nav_bar.add_widget(Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: setattr(self.manager, 'current', 'menu')))
         
     def load(self, lst):
         self.current_exercises = lst 
@@ -3164,10 +3252,11 @@ class UpdateList(BaseScroll):
         for n in lst: 
             names = ["Abduction", "Adduction"] if n == "Abduction & adduction" else [n]
             for nm in names:
+                curr_disp = fmt_w(to_display_val(MarioData['Accessory_Weights'].get(nm, 0)))
                 b = BoxLayout(size_hint_y=None, height=dp(55), spacing=dp(10))
-                b.add_widget(make_row_lbl(f"{nm}: {fmt_w(to_display_val(MarioData['Accessory_Weights'].get(nm, 0)))} {unit}"))
-                btn = Button(text="Edit", size_hint_x=0.3)
-                btn.bind(on_release=lambda x, key=nm: UpdatePopup(key, lambda val, pop, k=key: self.sv(k, val, pop)).open())
+                b.add_widget(make_row_lbl(f"{nm}: {curr_disp} {unit}"))
+                btn = Button(text="Edit", font_size=BTN_TEXT_SIZE, size_hint_x=0.3)
+                btn.bind(on_release=lambda x, key=nm, init_v=curr_disp: UpdatePopup(key, lambda val, pop, k=key: self.sv(k, val, pop), initial_text=init_v).open())
                 b.add_widget(btn)
                 self.content.add_widget(b)
                 
@@ -3177,12 +3266,19 @@ class UpdateList(BaseScroll):
             return
         try:
             raw = float(v)
+            if not math.isfinite(raw):
+                p.show_error("Enter a valid number.")
+                return
             is_bw_ex = k in BW_ACCESSORIES
             if is_bw_ex and raw < 0:
                 p.show_error("Weight cannot be negative.")
                 return
             if not is_bw_ex and raw <= 0:
                 p.show_error("Weight must be greater than 0.")
+                return
+            max_w = get_max_lift_display()
+            if raw > max_w:
+                p.show_error(f"Weight cannot exceed {int(max_w)} {get_unit()}.")
                 return
             MarioData['Accessory_Weights'][k] = from_display_val(raw)
             save_d()
@@ -3195,6 +3291,7 @@ class UpdatePR(BaseScroll):
     def __init__(self, **kw):
         self.back_target = 'u_menu'
         super().__init__(**kw)
+        self.nav_bar.add_widget(Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: setattr(self.manager, 'current', 'menu')))
 
     def on_enter(self):
         super().on_enter()
@@ -3206,10 +3303,11 @@ class UpdatePR(BaseScroll):
         self.content.add_widget(l) 
         
         for k, v in MarioData['PRs'].items(): 
+            curr_disp = fmt_w(to_display_val(v))
             b = BoxLayout(size_hint_y=None, height=dp(55), spacing=dp(10))
-            b.add_widget(make_row_lbl(f"{k}: {fmt_w(to_display_val(v))} {unit}"))
-            btn = Button(text="Edit", size_hint_x=0.3)
-            btn.bind(on_release=lambda x, key=k: UpdatePopup(key, lambda val, pop, target=key: self.sv(target, val, pop)).open())
+            b.add_widget(make_row_lbl(f"{k}: {curr_disp} {unit}"))
+            btn = Button(text="Edit", font_size=BTN_TEXT_SIZE, size_hint_x=0.3)
+            btn.bind(on_release=lambda x, key=k, init_v=curr_disp: UpdatePopup(key, lambda val, pop, target=key: self.sv(target, val, pop), initial_text=init_v).open())
             b.add_widget(btn)
             self.content.add_widget(b)
             
@@ -3219,8 +3317,12 @@ class UpdatePR(BaseScroll):
             return
         try:
             raw = float(v)
-            if raw <= 0:
+            if raw <= 0 or not math.isfinite(raw):
                 p.show_error("Weight must be greater than 0.")
+                return
+            max_w = get_max_lift_display()
+            if raw > max_w:
+                p.show_error(f"Weight cannot exceed {int(max_w)} {get_unit()}.")
                 return
             MarioData['PRs'][k] = from_display_val(raw)
             if k in MarioData.get("W5_Goals", {}): 
@@ -3235,12 +3337,13 @@ class UpdateCats(BaseScreen):
     def __init__(self, **kw):
         self.back_target = 'u_menu'
         super().__init__(**kw)
-        self.content_area.add_widget(Label(text="SELECT BODY PART", font_size='22sp', size_hint_y=None, height=dp(60)))
+        self.nav_bar.add_widget(Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: setattr(self.manager, 'current', 'menu')))
+        self.content_area.add_widget(Label(text="SELECT BODY PART", font_size='22sp', bold=True, size_hint_y=None, height=dp(60)))
         box = BoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None)
         box.bind(minimum_height=box.setter('height'))
         
         for p in ["UPPER BODY", "LOWER BODY"]: 
-            b = Button(text=p, size_hint_y=None, height=dp(60))
+            b = Button(text=p, font_size='18sp', size_hint_y=None, height=dp(60))
             b.bind(on_release=lambda x, pt=p: [App.get_running_app().root.get_screen('u_mg').load(pt), setattr(self.manager, 'current', 'u_mg')])
             box.add_widget(b)
             
@@ -3252,33 +3355,41 @@ class UpdateMuscleGroup(BaseScroll):
     def __init__(self, **kw): 
         self.back_target = 'u_cat'
         super().__init__(**kw)
+        self.nav_bar.add_widget(Button(text="Main Menu", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=lambda x: setattr(self.manager, 'current', 'menu')))
         
     def load(self, part):
         self.content.clear_widgets()
-        self.content.add_widget(Label(text=part, font_size='22sp', size_hint_y=None, height=dp(60))) 
+        self.content.add_widget(Label(text=part, font_size='22sp', bold=True, size_hint_y=None, height=dp(60))) 
         for m in CATS[part]:
-            b = Button(text=m, size_hint_y=None, height=dp(60))
+            b = Button(text=m, font_size='18sp', size_hint_y=None, height=dp(60))
             b.bind(on_release=lambda x, mg=m: [App.get_running_app().root.get_screen('u_lst').load(CATS[part][mg]), setattr(self.manager, 'current', 'u_lst')])
             self.content.add_widget(b)
 
 class NewUser(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
-        self.layout = BoxLayout(orientation='vertical', padding=dp(10), spacing=dp(10))
+        self.layout = BoxLayout(orientation='vertical', padding=get_screen_padding(), spacing=dp(10))
         self.scroll = ScrollView()
         self.content = GridLayout(cols=1, spacing=dp(10), size_hint_y=None, padding=[0,dp(10),0,dp(10)])
         self.content.bind(minimum_height=self.content.setter('height'))
         self.scroll.add_widget(self.content)
         self.layout.add_widget(self.scroll)
         
-        wl = Label(text="Pressing save will reset all weight data.", color=RED, size_hint_y=None, halign='center', valign='middle')
+        self.content.add_widget(Label(text="NEW USER", font_size='24sp', bold=True, size_hint_y=None, height=dp(50)))
+        wl = Label(
+            text="Pressing save will reset all weight data, workout progress, bodyweight logs, and personal notes.",
+            color=RED,
+            size_hint_y=None,
+            halign='center',
+            valign='middle'
+        )
         wl.bind(width=lambda*x: wl.setter('text_size')(wl, (wl.width, None)))
         wl.bind(texture_size=lambda *x: wl.setter('height')(wl, wl.texture_size[1] + dp(10)))
         self.content.add_widget(wl)
         
         btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(10))
-        btns.add_widget(Button(text="SAVE", background_color=RED, on_release=self.confirm_save))
-        btns.add_widget(Button(text="CANCEL", on_release=lambda x: setattr(self.manager, 'current', 'menu')))
+        btns.add_widget(Button(text="Back", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=self.go_back))
+        btns.add_widget(Button(text="SAVE", font_size=BTN_TEXT_SIZE, background_color=RED, on_release=self.confirm_save))
         self.layout.add_widget(btns)
         self.add_widget(self.layout)
         
@@ -3290,13 +3401,24 @@ class NewUser(Screen):
             l = make_row_lbl(f"{f}: ...")
             self.lbls[f] = l
             b.add_widget(l)
-            btn = Button(text="Edit", size_hint_x=0.3)
-            flt = 'int' if f in ["Age", "Resting HR"] else 'float'
-            btn.bind(on_release=lambda x, key=f, fl=flt: UpdatePopup(key, lambda val, pop, target=key: self.sv(target, val, pop), input_filter=fl).open())
+            btn = Button(text="Edit", font_size=BTN_TEXT_SIZE, size_hint_x=0.3)
+            btn.bind(on_release=lambda x, key=f: self.open_edit_popup(key))
             b.add_widget(btn)
             self.content.add_widget(b)
+
+    def go_back(self, i=None):
+        self.manager.current = 'menu'
+
+    def open_edit_popup(self, key):
+        flt = 'int' if key in ["Age", "Resting HR"] else 'float'
+        if key in ["Bench Press", "Deadlift", "Squat", "Bodyweight"]:
+            init_v = fmt_w(to_display_val(self.temp.get(key, 0)))
+        else:
+            init_v = str(int(self.temp.get(key, 0)))
+        UpdatePopup(key, lambda val, pop, target=key: self.sv(target, val, pop), input_filter=flt, initial_text=init_v).open()
             
     def on_enter(self):
+        self.scroll.scroll_y = 1
         dt = MarioData
         self.temp = {k: dt['PRs'].get(k, 0) for k in ["Bench Press", "Deadlift", "Squat"]}
         self.temp["Bodyweight"] = dt['Stats'].get('Bodyweight', 0)
@@ -3339,8 +3461,12 @@ class NewUser(Screen):
                 self.temp["Resting HR"] = rhr_val
             else:
                 val = float(v)
-                if val <= 0:
+                if val <= 0 or not math.isfinite(val):
                     p.show_error("Value must be greater than 0.")
+                    return
+                max_v = get_max_bw_display() if target_key == "Bodyweight" else get_max_lift_display()
+                if val > max_v:
+                    p.show_error(f"Value cannot exceed {int(max_v)} {get_unit()}.")
                     return
                 self.temp[target_key] = from_display_val(val)
 
@@ -3381,7 +3507,13 @@ class NewUser(Screen):
             "Shrugs": rnd_min(dl * 0.4 + bw * 0.2), "Wrist curls": rnd_min(b * 0.15 + bw * 0.1),
             "Farmer carry": rnd_min(dl * 0.3 + bw * 0.4), "Step ups": rnd_min(s * 0.2 + bw * 0.2)
         })
-        d["Bodyweight_Log"] = []
+        start_u = get_unit()
+        start_bw = round(to_display_val(bw), 2)
+        d["Bodyweight_Log"] = [{
+            "date": datetime.date.today().isoformat(),
+            "weight": start_bw,
+            "unit": start_u
+        }] if start_bw > 0 else []
         d["Pip_Progress"] = {}
         d["Timers"] = {"Cardio": {}}
         d["W5_Goals"] = {}
@@ -3411,7 +3543,7 @@ class PersonalNotes(BaseScreen):
         self.input = TextInput(multiline=True, font_size=TEXT_SIZE, size_hint_x=1, size_hint_y=1, use_bubble=True, use_handles=True)
         self.content_area.add_widget(self.input)
         
-        self.nav_bar.add_widget(Button(text="Back", background_color=BLUE, on_release=self.sv))
+        self.nav_bar.add_widget(Button(text="Back", font_size=BTN_TEXT_SIZE, background_color=BLUE, on_release=self.sv))
         
     def on_enter(self): 
         self.input.text = MarioData.get('Notes', "")
@@ -3494,7 +3626,7 @@ class MarioApp(App):
                     save_d()
                 p.dismiss()
             
-            c.add_widget(Button(text="OK", size_hint_y=None, height=dp(50), on_release=on_ok))
+            c.add_widget(Button(text="OK", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(50), on_release=on_ok))
             p.content = c
             p.open()
 
@@ -3580,7 +3712,11 @@ if __name__ == '__main__':
         print(err)
         class CrashReportApp(App):
             def build(self):
-                layout = BoxLayout(orientation='vertical', padding=dp(20), spacing=dp(10))
+                layout = BoxLayout(
+                    orientation='vertical',
+                    padding=[dp(20), max(dp(20), get_top_padding()), dp(20), max(dp(20), get_bottom_padding())],
+                    spacing=dp(10)
+                )
                 layout.add_widget(Label(text="CRASH DETECTED:", color=(1, 0, 0, 1), font_size='24sp', size_hint_y=None, height=dp(50)))
                 scroll = ScrollView()
                 err_label = Label(text=err, color=(1, 1, 1, 1), size_hint_y=None)
@@ -3588,6 +3724,6 @@ if __name__ == '__main__':
                 err_label.bind(width=lambda instance, value: setattr(instance, 'text_size', (value, None)))
                 scroll.add_widget(err_label)
                 layout.add_widget(scroll)
-                layout.add_widget(Button(text="CLOSE", size_hint_y=None, height=dp(80), on_release=lambda x: self.stop()))
+                layout.add_widget(Button(text="CLOSE", font_size=BTN_TEXT_SIZE, size_hint_y=None, height=dp(80), on_release=lambda x: self.stop()))
                 return layout
         CrashReportApp().run()
