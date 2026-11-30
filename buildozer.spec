@@ -19,7 +19,7 @@ source.include_exts = py,png,jpg,kv,atlas,ttf
 version = 7
 
 # Comma-separated Python dependencies (add any extra libraries your app imports)
-requirements = python3,kivy
+requirements = python3==3.13.16,hostpython3==3.13.16,kivy
 
 # Supported orientations: portrait, landscape, or all
 orientation = portrait
