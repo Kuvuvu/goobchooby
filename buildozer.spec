@@ -1,10 +1,10 @@
 [app]
 
 # App display name
-title = My Kivy App
+title = Goopy's 5-Week Program
 
 # Lowercase letters/numbers only, no spaces
-package.name = mykivyapp
+package.name = goopys5weekprogram
 
 # Reverse domain format (e.g., org.yourname)
 package.domain = org.example
