@@ -80,7 +80,7 @@ def get_info_text():
         "to create 'the pump' (cellular swelling), signaling your body to repair and grow muscle tissue.\n\n"
         "[b]PROGRESSION METHODS[/b]\n"
         "Growth comes from Progressive Overload. For main lifts, weight increases linearly. "
-        "For accessories, use Double Progression: keep the weight the same until you can hit all 10 reps for all 4 sets with good form. "
+        "For accessories, use Double Progression: keep the weight the same until you can hit all 12 reps on the 4th set with good form. "
         "Only then do you increase the weight.\n\n"
         "[b]REST & RECOVERY[/b]\n"
         "You do not grow in the gym; you grow while you sleep. The plan includes a specific Deload (Week 5) to allow accumulated "
@@ -102,7 +102,7 @@ def get_info_text():
 
 NOTE_MAIN = """[b]MAIN EXERCISE RULES[/b]\n\nThe percentage refers to the percentage of your 1 rep max (your "PR"), with your 1 rep max being 100%. This is automatically calculated."""
 NOTE_PR = """[b]PR ATTEMPT RULES[/b]\n\nWarm up and rest a minimum of 5 minutes before attempting a PR. A PR is not valid if form is not correct. If a new PR is achieved, update the Big 3 weights data to reflect the new values."""
-NOTE_ACC = """[b]ACCESSORY RULES[/b]\n\nOnce you can do 4x10, do 4x11, then 4x12. Once you can do 4x12, increase max weight by the smallest increment possible and aim for 4x10. Update the accessory weights data to reflect the new values. Repeat the process in order to progressively overload."""
+NOTE_ACC = """[b]ACCESSORY RULES[/b]\n\nOnce you can do 12 reps on your 4th set on two consecutive exercise days, increase max weight by the smallest increment possible and repeat. Update the accessory weights data to reflect the new values. Repeat the process in order to progressively overload."""
 NOTE_DELOAD = """[b]DELOAD RULES[/b]\n\nThese must be easy and are meant to dissipate fatigue and allow for recovery. The percentage refers to the percentage of your 10 rep max."""
 NOTE_ALL = """[b]GENERAL RULES[/b]\n\nIf you are unable to do all the reps consistently across all the sets, DO NOT REDUCE THE WEIGHT. Instead, reduce the rep count. Once comfortable, increase the rep count until you achieve the planned reps."""
 
@@ -1042,7 +1042,7 @@ class Menu(Screen):
         self.top_box = BoxLayout(orientation='vertical', spacing=dp(10), size_hint_y=None)
         self.top_box.bind(minimum_height=self.top_box.setter('height'))
         
-        self.top_box.add_widget(Label(text="MARIO'S 5-WEEK PROGRAM", font_size='24sp', bold=True, size_hint_y=None, height=dp(60)))
+        self.top_box.add_widget(Label(text="GOOPY'S 5-WEEK PROGRAM", font_size='24sp', bold=True, size_hint_y=None, height=dp(60)))
         
         for t, s in [
             ("Custom Workout", 'custom_sel'),
